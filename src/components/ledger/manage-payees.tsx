@@ -8,6 +8,7 @@ import {
   Drawer,
   DrawerContent,
   DrawerDescription,
+  DrawerFooter,
   DrawerHeader,
   DrawerTitle,
 } from "@/components/ui/drawer";
@@ -258,6 +259,11 @@ export function ManagePayees({
           <TypeBlock title="Income" type="income" onAskDelete={setPending} />
           <TypeBlock title="Expenses" type="expense" onAskDelete={setPending} />
         </div>
+        <DrawerFooter>
+          <Button type="button" onClick={() => onOpenChange(false)} className="w-full">
+            OK
+          </Button>
+        </DrawerFooter>
       </DrawerContent>
     </Drawer>
   );
