@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { KeelCard, KeelCheck, KeelColumn, KeelColumnId, KeelSnapshot } from "./types";
+import type { KeelCard, KeelColumn, KeelColumnId, KeelSnapshot } from "./types";
 
 const STORAGE_KEY = "keel.board.v1";
 const IDB_NAME = "ledger-app";
@@ -25,20 +25,6 @@ export function isDoneColumn(col: Pick<KeelColumn, "id" | "title">): boolean {
 function readDoneAt(value: unknown): string | undefined {
   if (typeof value !== "string" || !ISO_DATE.test(value)) return undefined;
   return value;
-}
-
-function readChecks(value: unknown): KeelCheck[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const out: KeelCheck[] = [];
-  for (const item of value) {
-    if (!item || typeof item !== "object") continue;
-    const row = item as Partial<KeelCheck>;
-    const text = typeof row.text === "string" ? row.text.trim().slice(0, 80) : "";
-    if (!text || typeof row.id !== "string" || !row.id) continue;
-    out.push({ id: row.id, text, done: row.done === true });
-    if (out.length >= 40) break;
-  }
-  return out.length ? out : undefined;
 }
 
 function emptyBoard(now = Date.now()): KeelSnapshot {
@@ -73,13 +59,17 @@ export function asSnapshot(raw: unknown): KeelSnapshot | null {
     if (!title) continue;
     const note = typeof card.note === "string" ? card.note.trim().slice(0, 400) : undefined;
     const doneAt = readDoneAt((card as KeelCard).doneAt);
+    const folioId =
+      typeof (card as KeelCard).folioId === "string"
+        ? (card as KeelCard).folioId!.trim().slice(0, 80)
+        : undefined;
     cards.push({
       id: card.id,
       columnId: card.columnId,
       title,
       note: note || undefined,
       doneAt,
-      checks: readChecks((card as KeelCard).checks),
+      folioId: folioId || undefined,
     });
   }
   return { v: 2, updatedAt: o.updatedAt, columns, cards };
@@ -152,11 +142,14 @@ type KeelState = {
   addColumn: (title: string) => KeelColumn | null;
   renameColumn: (id: KeelColumnId, title: string) => boolean;
   deleteColumn: (id: KeelColumnId) => void;
-  addCard: (columnId: KeelColumnId, title: string, note?: string) => KeelCard | null;
-  updateCard: (id: string, patch: { title?: string; note?: string; doneAt?: string | null; checks?: KeelCheck[] | null }) => boolean;
+  moveColumn: (id: KeelColumnId, index: number) => void;
+  addCard: (columnId: KeelColumnId, title: string, note?: string, folioId?: string) => KeelCard | null;
+  updateCard: (
+    id: string,
+    patch: { title?: string; note?: string; doneAt?: string | null; folioId?: string | null },
+  ) => boolean;
   deleteCard: (id: string) => void;
   moveCard: (cardId: string, columnId: KeelColumnId, index: number) => void;
-  moveColumn: (columnId: KeelColumnId, toIndex: number) => void;
   replaceBoard: (snap: KeelSnapshot) => boolean;
 };
 
@@ -226,7 +219,17 @@ export const useKeel = create<KeelState>((_set, get) => ({
     });
   },
 
-  addCard: (columnId, title, note) => {
+  moveColumn: (id, index) => {
+    const columns = [...get().columns];
+    const from = columns.findIndex((column) => column.id === id);
+    if (from < 0 || index < 0 || index >= columns.length || from === index) return;
+    const [row] = columns.splice(from, 1);
+    if (!row) return;
+    columns.splice(index, 0, row);
+    commit({ columns });
+  },
+
+  addCard: (columnId, title, note, folioId) => {
     if (!get().columns.some((c) => c.id === columnId)) return null;
     const cleaned = title.trim().slice(0, 120);
     if (!cleaned) return null;
@@ -237,6 +240,7 @@ export const useKeel = create<KeelState>((_set, get) => ({
       title: cleaned,
       note: note?.trim().slice(0, 400) || undefined,
       doneAt: isDoneColumn(dest) ? todayIso() : undefined,
+      folioId: folioId?.trim().slice(0, 80) || undefined,
     };
     commit({ cards: [...get().cards, row] });
     return row;
@@ -255,8 +259,11 @@ export const useKeel = create<KeelState>((_set, get) => ({
         if (patch.doneAt !== undefined) {
           doneAt = patch.doneAt && ISO_DATE.test(patch.doneAt) ? patch.doneAt : undefined;
         }
-        const checks = patch.checks !== undefined ? readChecks(patch.checks) : c.checks;
-        return { ...c, title: title || c.title, note, doneAt, checks };
+        let folioId = c.folioId;
+        if (patch.folioId !== undefined) {
+          folioId = patch.folioId?.trim().slice(0, 80) || undefined;
+        }
+        return { ...c, title: title || c.title, note, doneAt, folioId };
       }),
     });
     return true;
@@ -290,16 +297,6 @@ export const useKeel = create<KeelState>((_set, get) => ({
     const cards = [...without];
     cards.splice(at, 0, next);
     commit({ cards });
-  },
-
-  moveColumn: (columnId, toIndex) => {
-    const columns = get().columns;
-    const from = columns.findIndex((c) => c.id === columnId);
-    if (from < 0 || toIndex < 0 || toIndex >= columns.length || from === toIndex) return;
-    const next = columns.slice();
-    const [row] = next.splice(from, 1);
-    next.splice(toIndex, 0, row!);
-    commit({ columns: next });
   },
 
   replaceBoard: (snap) => {

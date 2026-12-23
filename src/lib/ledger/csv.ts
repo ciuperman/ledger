@@ -218,7 +218,8 @@ type Col =
   | "income"
   | "expense"
   | "amount"
-  | "note";
+  | "note"
+  | "items";
 
 const HEADER_MAP: Record<string, Col> = {
   date: "date",
@@ -259,6 +260,9 @@ const HEADER_MAP: Record<string, Col> = {
   description: "note",
   descriere: "note",
   memo: "note",
+  items: "items",
+  produse: "items",
+  linii: "items",
 };
 
 function headerKey(raw: string): Col | null {
@@ -329,6 +333,40 @@ function mapHeaders(row: string[]): Partial<Record<Col, number>> | null {
   });
   if (hits >= 2 && (map.date !== undefined || map.payee !== undefined)) return map;
   return null;
+}
+
+function parseItemsField(raw: string): Transaction["items"] {
+  const items: NonNullable<Transaction["items"]> = [];
+  for (const part of raw.split(";")) {
+    let rest = part.trim();
+    if (!rest) continue;
+    let quantity: number | undefined;
+    const qty = rest.match(/^(\d+(?:[.,]\d+)?)\s*x\s+/i);
+    if (qty) {
+      const n = Number(qty[1]!.replace(",", "."));
+      if (Number.isFinite(n) && n > 0) quantity = Math.round(n * 1000) / 1000;
+      rest = rest.slice(qty[0].length);
+    }
+    let price: number | undefined;
+    const priceMatch = rest.match(/\s*=\s*(\d+(?:[.,]\d+)?)\s*$/);
+    if (priceMatch?.[1]) {
+      const n = Number(priceMatch[1].replace(",", "."));
+      if (Number.isFinite(n) && n >= 0) price = Math.round(n * 100) / 100;
+      rest = rest.slice(0, priceMatch.index);
+    }
+    let unit: number | undefined;
+    const unitMatch = rest.match(/\s*@\s*(\d+(?:[.,]\d+)?)\s*$/);
+    if (unitMatch?.[1]) {
+      const n = Number(unitMatch[1].replace(",", "."));
+      if (Number.isFinite(n) && n >= 0) unit = Math.round(n * 100) / 100;
+      rest = rest.slice(0, unitMatch.index);
+    }
+    const name = normalizeLabel(rest).slice(0, 80);
+    if (!name) continue;
+    items.push({ name, quantity, unit, price });
+    if (items.length >= 80) break;
+  }
+  return items.length > 0 ? items : undefined;
 }
 
 function cell(row: string[], index: number | undefined): string {
@@ -441,6 +479,7 @@ export function csvToLedger(text: string): CsvLedger {
 
     const catLabel = cell(row, cols.category);
     const noteRaw = cell(row, cols.note);
+    const items = parseItemsField(cell(row, cols.items));
     const productRaw = cell(row, cols.product);
     const qtyRaw = cell(row, cols.quantity);
     const category = categoryId(catLabel, type);
@@ -455,9 +494,10 @@ export function csvToLedger(text: string): CsvLedger {
       category,
       date,
       payee: addPayee(payeeRaw, type, category),
-      note: noteRaw ? normalizeLabel(noteRaw).slice(0, 160) : undefined,
+      note: noteRaw ? normalizeLabel(noteRaw).slice(0, 4000) : undefined,
       product: product || undefined,
       quantity,
+      items,
     });
   }
 

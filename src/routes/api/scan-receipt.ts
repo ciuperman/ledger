@@ -65,30 +65,30 @@ function readItems(value: unknown): { name: string; quantity?: number; unit?: nu
   if (!Array.isArray(value)) return [];
   const items: { name: string; quantity?: number; unit?: number; price?: number }[] = [];
   for (const row of value) {
-    if (!row || typeof row !== "object") continue;
-    const record = row as {
-      name?: unknown;
-      quantity?: unknown;
-      qty?: unknown;
-      unit?: unknown;
-      unitPrice?: unknown;
-      pret?: unknown;
-      price?: unknown;
-      total?: unknown;
-      value?: unknown;
-    };
-    const name = clip(record.name, 80);
+    let name: string | undefined;
+    let quantity: number | undefined;
+    let unit: number | undefined;
+    let price: number | undefined;
+    if (Array.isArray(row)) {
+      name = clip(row[0], 80);
+      quantity = normalizeAmount(row[1]);
+      unit = normalizeAmount(row[2]);
+      price = normalizeAmount(row[3]);
+    } else if (row && typeof row === "object") {
+      const record = row as Record<string, unknown>;
+      name = clip(record.name ?? record.n, 80);
+      quantity = normalizeAmount(record.quantity ?? record.qty ?? record.q);
+      unit = normalizeAmount(record.unit ?? record.unitPrice ?? record.pret ?? record.u);
+      price = normalizeAmount(record.price ?? record.total ?? record.value ?? record.p);
+    }
     if (!name) continue;
-    const quantity = normalizeAmount(record.quantity ?? record.qty);
-    const unit = normalizeAmount(record.unit ?? record.unitPrice ?? record.pret);
-    const price = normalizeAmount(record.price ?? record.total ?? record.value);
     items.push({
       name,
-      quantity: quantity && quantity > 0 && quantity <= 1_000_000 ? quantity : undefined,
+      quantity: quantity && quantity <= 1_000_000 ? quantity : undefined,
       unit,
       price: price ?? unit,
     });
-    if (items.length >= 30) break;
+    if (items.length >= 80) break;
   }
   return items;
 }
@@ -96,11 +96,24 @@ function readItems(value: unknown): { name: string; quantity?: number; unit?: nu
 function parseModelJson(text: string): unknown {
   const trimmed = text.trim();
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  return JSON.parse(fenced?.[1] ?? trimmed);
+  const body = (fenced?.[1] ?? trimmed).trim();
+  try {
+    return JSON.parse(body);
+  } catch {
+    const start = body.indexOf("{");
+    if (start < 0) throw new Error("bad json");
+    let slice = body.slice(start).replace(/,\s*[^,\]\}]*$/, "");
+    const quotes = slice.match(/(?<!\\)"/g)?.length ?? 0;
+    if (quotes % 2 === 1) slice += '"';
+    const openSq = (slice.match(/\[/g)?.length ?? 0) - (slice.match(/\]/g)?.length ?? 0);
+    const openBr = (slice.match(/\{/g)?.length ?? 0) - (slice.match(/\}/g)?.length ?? 0);
+    slice += "]".repeat(Math.max(0, openSq)) + "}".repeat(Math.max(0, openBr));
+    return JSON.parse(slice);
+  }
 }
 
 const ORDER_RULES =
-  "This may be a paper receipt or an online order. Read every product line, not only the total. Use the amount actually paid (TOTAL / TOTAL DE PLATA), not a line item. Dates may be YYYY-MM-DD or DD.MM.YYYY. Amounts may use a comma decimal. Payee is the shop. Category is 1-2 words. Items are the products. For each item read the printed unit price (PRET / pret unitar) as unit, and the line amount (VALOARE) as price. Quantity is how many, or 1 if not printed. If only one amount is printed, put it in both unit and price. Skip tax, discount summary, subtotal, and the grand total. At most 30 items.";
+  "This may be a paper receipt, part of a long receipt, or an online order. Read every product line you can see, not only the total. Use the amount actually paid (TOTAL / TOTAL DE PLATA) only when that grand total is visible; if this image is only the top or middle and has no grand total, set amount to 0. Dates may be YYYY-MM-DD or DD.MM.YYYY. Amounts may use a comma decimal. Payee is the shop. Category is 1-2 words. Note stays empty. Each item is [name, quantity, unitPrice, lineTotal]. Name is the printed product, short. Quantity is CANT / BUC, or the weight (5 for 5KG), otherwise 1. unitPrice is PRET. lineTotal is VALOARE. If only one amount is printed, repeat it. Skip tax, discount summary, subtotal, and the grand total from the item list. Include every product line, up to 80. No prose.";
 
 async function completeOrder(
   key: string,
@@ -126,12 +139,12 @@ async function completeOrder(
       messages: [
         {
           role: "system",
-          content: `${ORDER_RULES} Today is ${todayIso}. The current year is ${today.getFullYear()}. Use ${today.getFullYear()} unless the receipt clearly prints another year. A 2-digit year 26 means ${today.getFullYear()}. ${known} Reply with only JSON: {"amount": number, "date": string, "payee": string, "category": string, "note": string, "items": [{"name": string, "quantity": number, "unit": number, "price": number}]}.`,
+          content: `${ORDER_RULES} Today is ${todayIso}. The current year is ${today.getFullYear()}. Use ${today.getFullYear()} unless the receipt clearly prints another year. A 2-digit year 26 means ${today.getFullYear()}. ${known} Reply with only this JSON shape: {"amount": number, "date": "YYYY-MM-DD", "payee": string, "category": string, "note": "", "items": [["name", quantity, unitPrice, lineTotal]]}.`,
         },
         { role: "user", content: userContent },
       ],
       response_format: { type: "json_object" },
-      max_tokens: 2200,
+      max_tokens: 4000,
     }),
   });
 }
@@ -176,7 +189,7 @@ export const Route = createFileRoute("/api/scan-receipt")({
           : `Extract this online order confirmation:\n${orderText.slice(0, MAX_TEXT_CHARS)}`;
 
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 22_000);
+        const timer = setTimeout(() => controller.abort(), 50_000);
         try {
           let res = await completeOrder(key, "grok-4.5", categories, userContent, controller.signal);
           if (res.status === 429 || res.status === 404) {
@@ -196,20 +209,33 @@ export const Route = createFileRoute("/api/scan-receipt")({
             return new Response("Could not read that order.", { status: 422 });
           }
           const row = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+          const items = readItems(row.items ?? row.products ?? row.lines);
+          const note = clip(row.note, 4000);
+          const stuffed =
+            note &&
+            items.length >= 2 &&
+            items.filter((item) => note.toLowerCase().includes(item.name.toLowerCase())).length >=
+              Math.min(3, items.length);
           const parsed = {
             amount: normalizeAmount(row.amount ?? row.total),
             date: normalizeDate(row.date),
             payee: clip(row.payee ?? row.merchant ?? row.vendor, 80),
             category: clip(row.category, 40),
-            note: clip(row.note, 160),
-            items: readItems(row.items ?? row.products ?? row.lines),
+            note: stuffed ? undefined : note,
+            items,
           };
-          if (!parsed.amount) {
+          if (!parsed.amount && parsed.items.length === 0) {
             return new Response("Couldn't read the total. Crop the bottom of the receipt.", { status: 422 });
           }
           return Response.json(parsed);
-        } catch {
-          return new Response("Scanner is busy. Try again in a minute.", { status: 503 });
+        } catch (err) {
+          const timedOut = err instanceof Error && err.name === "AbortError";
+          return new Response(
+            timedOut
+              ? "That receipt has many lines and the scan timed out. Try once more."
+              : "Scanner is busy. Try again in a minute.",
+            { status: 503 },
+          );
         } finally {
           clearTimeout(timer);
         }

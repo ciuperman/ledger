@@ -430,7 +430,7 @@ export function ManageRecurring({
                     placeholder="Optional"
                     value={draft.note}
                     onChange={(e) => setDraft((d) => ({ ...d, note: e.target.value }))}
-                    maxLength={160}
+                    maxLength={4000}
                   />
                 </div>
               </form>

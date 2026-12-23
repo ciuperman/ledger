@@ -126,6 +126,17 @@ export function windowFor(preset: RangePreset, now = new Date()): DateWindow {
   return { start, end, priorStart, priorEnd };
 }
 
+export function shiftWindow(win: DateWindow, days: number): DateWindow {
+  const back = Math.max(0, Math.round(days));
+  if (back === 0) return win;
+  const start = startOfDay(subDays(win.start, back));
+  const end = endOfDay(subDays(win.end, back));
+  const span = differenceInCalendarDays(end, start);
+  const priorEnd = endOfDay(subDays(start, 1));
+  const priorStart = startOfDay(subDays(priorEnd, span));
+  return { start, end, priorStart, priorEnd };
+}
+
 export function monthWindow(now = new Date()): { start: Date; end: Date } {
   return { start: startOfMonth(now), end: endOfMonth(now) };
 }
@@ -366,39 +377,43 @@ export function budgetProgress(
     .sort((a, b) => b.ratio - a.ratio || a.label.localeCompare(b.label));
 }
 
-function smaSeries(values: number[], period: number): (number | null)[] {
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function movingAverage(values: number[], period: number): (number | null)[] {
   const out: (number | null)[] = [];
   let sum = 0;
   for (let i = 0; i < values.length; i++) {
-    sum += values[i]!;
-    if (i >= period) sum -= values[i - period]!;
-    const used = Math.min(i + 1, period);
-    out.push(used < 2 ? null : sum / used);
+    sum += values[i] ?? 0;
+    if (i >= period) sum -= values[i - period] ?? 0;
+    out.push(i >= period - 1 ? round2(sum / period) : null);
   }
   return out;
 }
 
-/** Wilder RSI. `values` are the balance levels, like a price. */
-function rsiSeries(values: number[], period = 14): (number | null)[] {
+function relativeStrength(values: number[], period = 14): (number | null)[] {
   const out: (number | null)[] = new Array(values.length).fill(null);
   if (values.length <= period) return out;
   let gain = 0;
   let loss = 0;
   for (let i = 1; i <= period; i++) {
-    const delta = values[i]! - values[i - 1]!;
-    if (delta >= 0) gain += delta;
-    else loss -= delta;
+    const diff = (values[i] ?? 0) - (values[i - 1] ?? 0);
+    if (diff >= 0) gain += diff;
+    else loss -= diff;
   }
   let avgGain = gain / period;
   let avgLoss = loss / period;
-  out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  const at = (index: number) => {
+    if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
+    return Math.round((100 - 100 / (1 + avgGain / avgLoss)) * 10) / 10;
+  };
+  out[period] = at(period);
   for (let i = period + 1; i < values.length; i++) {
-    const delta = values[i]! - values[i - 1]!;
-    const up = delta > 0 ? delta : 0;
-    const down = delta < 0 ? -delta : 0;
-    avgGain = (avgGain * (period - 1) + up) / period;
-    avgLoss = (avgLoss * (period - 1) + down) / period;
-    out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    const diff = (values[i] ?? 0) - (values[i - 1] ?? 0);
+    avgGain = (avgGain * (period - 1) + (diff > 0 ? diff : 0)) / period;
+    avgLoss = (avgLoss * (period - 1) + (diff < 0 ? -diff : 0)) / period;
+    out[i] = at(i);
   }
   return out;
 }
@@ -411,53 +426,48 @@ export function balanceSeries(
   const sorted = [...txs].sort(
     (a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id),
   );
+  const from = startOfDay(subDays(range.start, 200));
+  const fromIso = format(from, "yyyy-MM-dd");
   const startIso = format(range.start, "yyyy-MM-dd");
   const endIso = format(range.end, "yyyy-MM-dd");
-  const firstMs = sorted[0] ? new Date(`${sorted[0].date}T00:00:00`).getTime() : range.start.getTime();
-  const historyStart = startOfDay(new Date(Math.max(firstMs, subDays(range.start, 200).getTime())));
-  const historyIso = format(historyStart, "yyyy-MM-dd");
   let bal = 0;
   if (!focused) {
     for (const tx of sorted) {
-      if (tx.date < historyIso) bal += signedAmount(tx.type, tx.amount);
+      if (tx.date < fromIso) bal += signedAmount(tx.type, tx.amount);
     }
   }
   const delta = new Map<string, number>();
   for (const tx of sorted) {
-    if (tx.date < historyIso || tx.date > endIso) continue;
+    if (tx.date < fromIso || tx.date > endIso) continue;
     delta.set(tx.date, (delta.get(tx.date) ?? 0) + signedAmount(tx.type, tx.amount));
   }
-  const days = eachDayOfInterval({
-    start: historyStart,
-    end: startOfDay(range.end),
-  });
+  const days = eachDayOfInterval({ start: from, end: startOfDay(range.end) });
   const balances: number[] = [];
-  for (const d of days) {
+  const rows = days.map((d) => {
     const iso = format(d, "yyyy-MM-dd");
     bal += delta.get(iso) ?? 0;
     balances.push(bal);
-  }
-  const ma20 = smaSeries(balances, 20);
-  const ma50 = smaSeries(balances, 50);
-  const ma200 = smaSeries(balances, 200);
-  const rsi = rsiSeries(balances);
-  const span = differenceInCalendarDays(range.end, range.start) + 1;
-  const points: BalancePoint[] = [];
-  for (let index = 0; index < days.length; index++) {
-    const d = days[index]!;
-    const iso = format(d, "yyyy-MM-dd");
-    if (iso < startIso) continue;
-    points.push({
-      date: iso,
-      label: span <= 120 ? format(d, "d MMM") : format(d, "MMM"),
-      balance: balances[index]!,
-      ma20: ma20[index] ?? null,
-      ma50: ma50[index] ?? null,
-      ma200: ma200[index] ?? null,
-      rsi: rsi[index] ?? null,
-    });
-  }
-  return points;
+    return { date: iso, label: format(d, "d MMM"), balance: bal };
+  });
+  const ma20 = movingAverage(balances, 20);
+  const ma50 = movingAverage(balances, 50);
+  const ma200 = movingAverage(balances, 200);
+  const rsi = relativeStrength(balances);
+  const windowStart = rows.findIndex((row) => row.date >= startIso);
+  const offset = focused && windowStart > 0 ? (balances[windowStart - 1] ?? 0) : 0;
+  return rows.slice(Math.max(windowStart, 0)).map((row, index) => {
+    const source = Math.max(windowStart, 0) + index;
+    const ma = (value: number | null) => (value == null ? null : round2(value - offset));
+    return {
+      date: row.date,
+      label: row.label,
+      balance: round2(row.balance - offset),
+      ma20: ma(ma20[source] ?? null),
+      ma50: ma(ma50[source] ?? null),
+      ma200: ma(ma200[source] ?? null),
+      rsi: rsi[source] ?? null,
+    };
+  });
 }
 
 function iterateBuckets(

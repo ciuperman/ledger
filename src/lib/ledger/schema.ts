@@ -8,7 +8,7 @@ export const transactionSchema = z.object({
   category: z.string().trim().min(1).max(80),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   payee: z.string().trim().min(1).max(80),
-  note: z.string().trim().max(160).optional(),
+  note: z.string().trim().max(4000).optional(),
   product: z.string().trim().min(1).max(80).optional(),
   quantity: z.number().finite().positive().max(1_000_000).optional(),
   items: z
@@ -20,7 +20,7 @@ export const transactionSchema = z.object({
         price: z.number().finite().min(0).max(1_000_000_000).optional(),
       }),
     )
-    .max(40)
+    .max(80)
     .optional(),
 });
 
@@ -43,7 +43,7 @@ export const recurringSchema = z.object({
   amount: z.number().finite().positive().max(1_000_000_000),
   category: z.string().trim().min(1).max(80),
   payee: z.string().trim().min(1).max(80),
-  note: z.string().trim().max(160).optional(),
+  note: z.string().trim().max(4000).optional(),
   frequency: z.enum(FREQUENCIES),
   nextDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   autoPost: z.boolean(),

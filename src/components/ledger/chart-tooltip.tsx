@@ -24,7 +24,9 @@ export function ChartTooltip({
       {label ? <p className="mb-1 text-muted-foreground">{label}</p> : null}
       <ul className="space-y-0.5">
         {payload.map((item) => {
+          if (item.value == null || item.value === "") return null;
           const n = typeof item.value === "number" ? item.value : Number(item.value);
+          if (!Number.isFinite(n)) return null;
           return (
             <li
               key={String(item.dataKey ?? item.name)}

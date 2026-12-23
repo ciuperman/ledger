@@ -155,7 +155,7 @@ export function isRecurring(value: unknown): value is RecurringBill {
     typeof r.payee === "string" &&
     r.payee.length > 0 &&
     r.payee.length <= 80 &&
-    (r.note === undefined || (typeof r.note === "string" && r.note.length <= 160)) &&
+    (r.note === undefined || (typeof r.note === "string" && r.note.length <= 4000)) &&
     typeof r.frequency === "string" &&
     FREQ_SET.has(r.frequency) &&
     typeof r.nextDate === "string" &&
@@ -277,7 +277,7 @@ function readItems(value: unknown): Transaction["items"] {
     const unit = money(record.unit);
     const price = money(record.price);
     items.push({ name, quantity, unit, price });
-    if (items.length >= 40) break;
+    if (items.length >= 80) break;
   }
   return items.length > 0 ? items : undefined;
 }

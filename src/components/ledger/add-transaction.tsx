@@ -45,49 +45,87 @@ function keepThisYear(iso: string): string {
   return time <= endToday.getTime() ? shifted : iso;
 }
 
-async function photoDataUrl(file: File): Promise<string> {
-  const bitmap = await loadBitmap(file);
+function jpegSlice(
+  bitmap: ImageBitmap,
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number,
+  dw: number,
+  dh: number,
+): string {
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(8, dw);
+  canvas.height = Math.max(8, dh);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Could not read photo");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", 0.72);
+}
+
+async function receiptImages(file: File): Promise<string[]> {
+  const bitmap = await createImageBitmap(file);
   try {
-    let width = Math.min(bitmap.width, 900);
-    let url = "";
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const scale = width / bitmap.width;
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(8, Math.round(bitmap.width * scale));
-      canvas.height = Math.max(8, Math.round(bitmap.height * scale));
-      const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("Could not read photo");
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      url = canvas.toDataURL("image/jpeg", 0.62);
-      if (url.length <= 420_000) return url;
-      width = Math.round(width * 0.75);
+    const maxW = 1100;
+    const scale = Math.min(1, maxW / bitmap.width);
+    const stripSrc = Math.round(1500 / scale);
+    const parts: string[] = [];
+    const overlap = Math.round(160 / scale);
+    for (let y = 0; y < bitmap.height && parts.length < 5; ) {
+      const sh = Math.min(stripSrc, bitmap.height - y);
+      let dw = Math.max(8, Math.round(bitmap.width * scale));
+      let dh = Math.max(8, Math.round(sh * scale));
+      let url = jpegSlice(bitmap, 0, y, bitmap.width, sh, dw, dh);
+      if (url.length > 420_000) {
+        dw = Math.round(dw * 0.75);
+        dh = Math.round(dh * 0.75);
+        url = jpegSlice(bitmap, 0, y, bitmap.width, sh, dw, dh);
+      }
+      if (url.length > 480_000) throw new Error("Photo is too large. Crop closer to the receipt.");
+      parts.push(url);
+      if (y + sh >= bitmap.height) break;
+      y += Math.max(1, sh - overlap);
     }
-    if (url.length > 480_000) throw new Error("Photo is too large. Keep the product lines in the crop.");
-    return url;
+    return parts;
   } finally {
     bitmap.close();
   }
 }
 
-async function loadBitmap(file: File): Promise<ImageBitmap> {
-  try {
-    return await createImageBitmap(file);
-  } catch {
-    const url = URL.createObjectURL(file);
-    try {
-      const image = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error("Could not read photo"));
-        el.src = url;
-      });
-      return await createImageBitmap(image);
-    } finally {
-      URL.revokeObjectURL(url);
+type ScanRow = {
+  amount?: number;
+  date?: string;
+  payee?: string;
+  category?: string;
+  note?: string;
+  items?: ReceiptItem[];
+};
+
+function mergeScans(parts: ScanRow[]): ScanRow {
+  const items: ReceiptItem[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    for (const item of part.items ?? []) {
+      if (!item?.name) continue;
+      const key = `${item.name.toLowerCase()}|${item.quantity ?? ""}|${item.price ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push(item);
+      if (items.length >= 80) break;
     }
   }
+  const first = parts[0] ?? {};
+  const last = [...parts].reverse().find((part) => part.amount) ?? parts[parts.length - 1] ?? {};
+  return {
+    amount: last.amount ?? first.amount,
+    date: last.date || first.date,
+    payee: first.payee || last.payee,
+    category: first.category || last.category,
+    note: parts.map((part) => part.note).find(Boolean),
+    items,
+  };
 }
 
 function emptyDraft(date: string): Draft {
@@ -274,7 +312,7 @@ export function AddTransaction({
       typeof data.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(data.date) ? data.date : draft.date,
     );
     const amount = typeof data.amount === "number" && data.amount > 0 ? String(data.amount) : "";
-    const items = Array.isArray(data.items) ? data.items.filter((item) => item.name).slice(0, 30) : [];
+    const items = Array.isArray(data.items) ? data.items.filter((item) => item.name).slice(0, 80) : [];
     setDraft((d) => ({
       ...d,
       type,
@@ -303,7 +341,7 @@ export function AddTransaction({
     setError(null);
   }
 
-  async function readOrder(body: { image?: string; text?: string }) {
+  async function fetchScan(body: { image?: string; text?: string }): Promise<ScanRow> {
     const res = await fetch(withPreviewPrefix("/api/scan-receipt"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -314,15 +352,16 @@ export function AddTransaction({
     });
     if (!res.ok) {
       const raw = await res.text();
-      if (res.status === 502 || res.status === 503 || res.status === 504) {
-        throw new Error("Server is busy. Try again in a minute.");
-      }
       const flat = raw.replace(/\s+/g, " ").trim();
       throw new Error(
-        !flat || flat.length > 180 || /<\/?[a-z!]/i.test(flat) ? "Could not read that." : flat,
+        !flat || flat.length > 180 || /<\/?[a-z!]/i.test(flat) ? "Could not read that receipt." : flat,
       );
     }
-    applyExtracted(await res.json());
+    return res.json();
+  }
+
+  async function readOrder(body: { image?: string; text?: string }) {
+    applyExtracted(await fetchScan(body));
   }
 
   async function onScan(file: File) {
@@ -335,7 +374,22 @@ export function AddTransaction({
     setScanning(true);
     setError(null);
     try {
-      await readOrder({ image: await photoDataUrl(file) });
+      const images = await receiptImages(file);
+      const settled = await Promise.all(
+        images.map(async (shot) => {
+          try {
+            return await fetchScan({ image: shot });
+          } catch (err) {
+            return err instanceof Error ? err : new Error("Scan failed");
+          }
+        }),
+      );
+      const rows = settled.filter((row): row is ScanRow => !(row instanceof Error));
+      if (rows.length === 0) {
+        const err = settled.find((row): row is Error => row instanceof Error);
+        throw err ?? new Error("Could not read that receipt.");
+      }
+      applyExtracted(rows.length === 1 ? rows[0] : mergeScans(rows));
     } catch (err) {
       fail(err instanceof Error ? err.message : "Scan failed");
     } finally {
@@ -450,7 +504,7 @@ export function AddTransaction({
       <DrawerContent>
         <DrawerHeader>
           <DrawerTitle>Add transaction</DrawerTitle>
-          <DrawerDescription>Check the scan, then save. Nothing is stored until you do.</DrawerDescription>
+          <DrawerDescription>Check the scan, then save. Only this photo is sent.</DrawerDescription>
         </DrawerHeader>
         <form
           className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5"
@@ -712,7 +766,7 @@ export function AddTransaction({
               placeholder="Optional"
               value={draft.note}
               onChange={(e) => setDraft((d) => ({ ...d, note: e.target.value }))}
-              maxLength={160}
+              maxLength={4000}
             />
           </div>
         </form>
@@ -723,7 +777,7 @@ export function AddTransaction({
             </p>
           ) : null}
           <Button type="button" onClick={submit} disabled={scanning}>
-            {scanning ? "Scanning…" : "Save transaction"}
+            {scanning ? "Reading…" : "Save transaction"}
           </Button>
         </DrawerFooter>
       </DrawerContent>

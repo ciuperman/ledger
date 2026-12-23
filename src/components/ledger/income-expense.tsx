@@ -12,15 +12,30 @@ import { formatAxis } from "@/lib/ledger/format";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ClientOnly } from "./client-only";
+import { ChartPan } from "./chart-pan";
 import { ChartTooltip } from "./chart-tooltip";
 
-export function IncomeExpense({ data }: { data: BarPoint[] }) {
+export function IncomeExpense({
+  data,
+  span,
+  shift,
+  onShift,
+  caption,
+}: {
+  data: BarPoint[];
+  span: number;
+  shift: number;
+  onShift: (days: number) => void;
+  caption?: string;
+}) {
   return (
     <Card className="stagger-in min-w-0" style={{ animationDelay: "240ms" }}>
       <CardHeader>
         <CardTitle>Income vs expenses</CardTitle>
+        {caption ? <p className="text-xs text-muted-foreground">{caption}</p> : null}
       </CardHeader>
       <CardContent>
+        <ChartPan span={span} shift={shift} onShift={onShift}>
         {data.every((d) => d.income === 0 && d.expense === 0) ? (
           <p className="py-10 text-center text-sm text-muted-foreground">
             No income or expenses in this range.
@@ -72,6 +87,7 @@ export function IncomeExpense({ data }: { data: BarPoint[] }) {
           </ClientOnly>
         </div>
         )}
+        </ChartPan>
       </CardContent>
     </Card>
   );

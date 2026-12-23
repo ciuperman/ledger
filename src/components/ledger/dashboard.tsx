@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, lazy, Suspense } from "react";
+import { differenceInCalendarDays, format } from "date-fns";
 import { Download, FileSpreadsheet, FileUp, MoreHorizontal, Package, Plus, Repeat, Smartphone, Tag, Upload, Users, Wallet } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -12,6 +13,7 @@ import {
   kpisFor,
   spendMix,
   windowFor,
+  shiftWindow,
   type LedgerFocus,
 } from "@/lib/ledger/analytics";
 import { categoryLabel, labelsEqual } from "@/lib/ledger/categories";
@@ -111,6 +113,7 @@ export function Dashboard({ nowIso, book = "ledger" }: { nowIso: string; book?: 
   const budgets = useLedger((s) => s.budgets);
   const recurrences = useLedger((s) => s.recurrences);
   const range = useLedger((s) => s.range);
+  const [chartShift, setChartShift] = useState(0);
   const setRange = useLedger((s) => s.setRange);
   const repairReceiptYears = useLedger((s) => s.repairReceiptYears);
   const persistOk = useLedger((s) => s.persistOk);
@@ -122,6 +125,10 @@ export function Dashboard({ nowIso, book = "ledger" }: { nowIso: string; book?: 
   const importBackup = useLedger((s) => s.importBackup);
   const importCsv = useLedger((s) => s.importCsv);
   const clearAll = useLedger((s) => s.clearAll);
+
+  useEffect(() => {
+    setChartShift(0);
+  }, [range]);
 
   const [focus, setFocus] = useState<LedgerFocus | null>(null);
   const [addOpen, setAddOpen] = useState(false);
@@ -182,24 +189,29 @@ export function Dashboard({ nowIso, book = "ledger" }: { nowIso: string; book?: 
 
   const model = useMemo(() => {
     const win = windowFor(range);
+    const chartWin = shiftWindow(win, chartShift);
     const scoped = filterFocused(transactions, focus);
     const now = new Date(nowIso);
     return {
       win,
+      chartSpan: differenceInCalendarDays(win.end, win.start) + 1,
+      chartLabel: chartShift
+        ? `${format(chartWin.start, "d MMM")} – ${format(chartWin.end, "d MMM")}`
+        : undefined,
       now,
       kpis: kpisFor(scoped, win),
       mix: spendMix(transactions, win, categories),
       incomeMix: incomePayeeMix(transactions, win),
       cats: categoryRows(scoped, win, categories),
-      bars: incomeExpenseBars(scoped, win, range),
-      balance: balanceSeries(scoped, win, Boolean(focus)),
+      bars: incomeExpenseBars(scoped, chartWin, range),
+      balance: balanceSeries(scoped, chartWin, Boolean(focus)),
       table: scoped
         .filter((tx) => inWindow(tx, win.start, win.end))
         .sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id)),
       budgets: budgetProgress(budgets, transactions, categories, now),
       recurring: splitRecurrences(recurrences, isoDate(now)),
     };
-  }, [transactions, range, focus, categories, budgets, recurrences, nowIso]);
+  }, [transactions, range, focus, categories, budgets, recurrences, nowIso, chartShift]);
 
   const categoryFocus = focus?.kind === "category" ? focus.id : null;
   const payeeFocus = focus?.kind === "payee" ? focus.name : null;
@@ -549,7 +561,14 @@ export function Dashboard({ nowIso, book = "ledger" }: { nowIso: string; book?: 
               />
             ) : (
               <Suspense fallback={<ChartFallback />}>
-                <BalanceChart data={model.balance} focused={Boolean(focus)} />
+                <BalanceChart
+                  data={model.balance}
+                  focused={Boolean(focus)}
+                  span={model.chartSpan}
+                  shift={chartShift}
+                  onShift={(days) => setChartShift(Math.min(800, days))}
+                  caption={model.chartLabel}
+                />
               </Suspense>
             )}
           </div>
@@ -587,7 +606,13 @@ export function Dashboard({ nowIso, book = "ledger" }: { nowIso: string; book?: 
               />
             ) : (
               <Suspense fallback={<ChartFallback />}>
-                <IncomeExpense data={model.bars} />
+                <IncomeExpense
+                  data={model.bars}
+                  span={model.chartSpan}
+                  shift={chartShift}
+                  onShift={(days) => setChartShift(Math.min(800, days))}
+                  caption={model.chartLabel}
+                />
               </Suspense>
             )}
           </div>
